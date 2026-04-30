@@ -25,7 +25,8 @@ public class VRServer : MonoBehaviour
         Simple,
         AsyncAndroid,
         AstcFormat,
-        RawImage
+        RawImage,
+        H264
     }
     private const DecodingType DECODING_TYPE = DecodingType.Simple;
 
@@ -262,6 +263,8 @@ public class VRServer : MonoBehaviour
                 return new AstcFrameDecodeStrategy(MaxPendingImageQueue);
             case DecodingType.RawImage:
                 return new RawFrameDecodeStrategy(MaxPendingImageQueue);
+            case DecodingType.H264:
+                return new H264DecodeStrategy(MaxPendingImageQueue);
             default:
                 return new SimpleJpegDecodeStrategy(MaxPendingImageQueue);
         }
@@ -279,6 +282,10 @@ public class VRServer : MonoBehaviour
             if (lowered == "image/jpeg" || lowered == "image/jpg")
             {
                 return DecodingType.Simple;
+            }
+            if (lowered == "video/h264")
+            {
+                return DecodingType.H264;
             }
             if (lowered == "application/octet-stream")
             {
@@ -322,10 +329,360 @@ public class VRServer : MonoBehaviour
                 continue;
             }
 
-            ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+            ThreadPool.QueueUserWorkItem(_ => HandleClientAutoDetect(client));
         }
     }
 
+    /// <summary>
+    /// Reads the first byte to detect binary TCP vs HTTP, then dispatches accordingly.
+    /// </summary>
+    private void HandleClientAutoDetect(TcpClient client)
+    {
+        using (client)
+        {
+            NetworkStream stream = null;
+            try
+            {
+                stream = client.GetStream();
+                stream.ReadTimeout = 5000;
+                stream.WriteTimeout = 5000;
+
+                // Peek at the first byte to decide protocol.
+                int firstByte = stream.ReadByte();
+                if (firstByte == -1)
+                    return;
+
+                if (TcpBinaryProtocol.LooksLikeBinaryProtocol((byte)firstByte))
+                {
+                    HandleBinaryConnection(client, stream, (byte)firstByte);
+                }
+                else
+                {
+                    HandleHttpConnection(stream, (byte)firstByte);
+                }
+            }
+            catch (Exception ex)
+            {
+                MyLogs.Log($"[WARN] VRServer: Client handling failed - {ex.Message}");
+            }
+            finally
+            {
+                try { stream?.Close(); } catch { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Handles a persistent binary TCP connection. Loops reading messages until disconnect.
+    /// </summary>
+    private void HandleBinaryConnection(TcpClient client, NetworkStream stream, byte firstByte)
+    {
+        MyLogs.Log("VRServer: Binary TCP client connected.");
+        client.NoDelay = true;
+        byte[] headerBuf = new byte[TcpBinaryProtocol.HeaderSize];
+
+        // Handle the first message (we already read its first byte).
+        if (!TcpBinaryProtocol.TryReadMessageWithFirstByte(stream, firstByte, headerBuf, out var firstMsg, 5000))
+        {
+            MyLogs.Log("[WARN] VRServer: Failed to read first binary message.");
+            return;
+        }
+        DispatchBinaryMessage(stream, firstMsg);
+
+        // Loop for subsequent messages on the persistent connection.
+        while (isRunning && client.Connected)
+        {
+            if (!TcpBinaryProtocol.TryReadMessage(stream, headerBuf, out var msg, 30000))
+                break;
+
+            DispatchBinaryMessage(stream, msg);
+        }
+
+        MyLogs.Log("VRServer: Binary TCP client disconnected.");
+    }
+
+    private void DispatchBinaryMessage(NetworkStream stream, TcpBinaryProtocol.Message msg)
+    {
+        switch (msg.Type)
+        {
+            case TcpBinaryProtocol.MessageType.GetCamera:
+                HandleGetCameraBinary(stream, msg.Payload);
+                break;
+            case TcpBinaryProtocol.MessageType.UploadImage:
+                HandleUploadImageBinary(msg.Payload);
+                break;
+            case TcpBinaryProtocol.MessageType.SendFov:
+                HandleSendFovBinary(stream, msg.Payload);
+                break;
+            case TcpBinaryProtocol.MessageType.TestGet:
+                TcpBinaryProtocol.WriteMessage(stream, TcpBinaryProtocol.MessageType.TestAck, "OK!");
+                break;
+            default:
+                MyLogs.Log($"[WARN] VRServer: Unknown binary message type {(int)msg.Type}");
+                break;
+        }
+    }
+
+    private void HandleGetCameraBinary(NetworkStream stream, byte[] body)
+    {
+        float? pendingMouseX = null;
+        float? pendingMouseY = null;
+        if (body != null && body.Length > 0 && mouseController != null)
+        {
+            if (TryParseMousePayload(body, out float mx, out float my))
+            {
+                pendingMouseX = mx;
+                pendingMouseY = my;
+            }
+        }
+
+        if (!hasReceivedFov)
+        {
+            TcpBinaryProtocol.WriteMessage(stream, TcpBinaryProtocol.MessageType.CameraResponse, "{\"request_fov\":1}");
+            return;
+        }
+
+        if (pendingMouseX.HasValue && pendingMouseY.HasValue)
+        {
+            float qx = pendingMouseX.Value;
+            float qy = pendingMouseY.Value;
+            ControllerHandler.QueueMouseCursorUpdate(mainThreadActions, mouseController, qx, qy);
+            RecordMouseCoordinates(qx, qy);
+        }
+
+        bool goCloser = ControllerHandler.IsLeftGrabButtonPressed();
+        string json = BuildCameraResponseJson(goCloser);
+        TcpBinaryProtocol.WriteMessage(stream, TcpBinaryProtocol.MessageType.CameraResponse, json);
+    }
+
+    private void HandleUploadImageBinary(byte[] payload)
+    {
+        if (payload == null || payload.Length == 0 || payload.Length > MaxImageSizeBytes)
+            return;
+
+        // Detect content type from payload bytes.
+        DecodingType decodingType = DetectDecodingTypeFromPayload(payload);
+        var decoder = GetDecoder(decodingType);
+
+        profilingHelper.RecordFrameQueued();
+        long stamp = profilingHelper.Stamp();
+        bool accepted = decoder != null && decoder.TryHandleUpload(payload);
+        profilingHelper.RecordUploadEnqueue(stamp);
+
+        if (!accepted)
+        {
+            profilingHelper.RecordFrameDropped();
+        }
+    }
+
+    private void HandleSendFovBinary(NetworkStream stream, byte[] body)
+    {
+        if (body != null && body.Length > 0)
+        {
+            if (TryParseFovPayload(body, out float vFov, out float hFov) && vFov > 0f && hFov > 0f)
+            {
+                mainThreadActions.Enqueue(() =>
+                {
+                    quadRender?.UpdateFov(hFov, vFov);
+                    MyLogs.Log($"VRServer: TCP FOV update H={hFov:F2} V={vFov:F2}");
+                });
+                hasReceivedFov = true;
+            }
+        }
+        TcpBinaryProtocol.WriteMessage(stream, TcpBinaryProtocol.MessageType.FovAck, Array.Empty<byte>());
+    }
+
+    /// <summary>
+    /// Detects whether the payload is H.264 (starts with Annex-B start code) or JPEG (starts with FFD8).
+    /// </summary>
+    private static DecodingType DetectDecodingTypeFromPayload(byte[] payload)
+    {
+        if (payload.Length >= 4 &&
+            payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x00 && payload[3] == 0x01)
+        {
+            return DecodingType.H264;
+        }
+        if (payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xD8)
+        {
+            return DecodingType.Simple; // JPEG
+        }
+        return DECODING_TYPE;
+    }
+
+    /// <summary>
+    /// Builds the camera pose JSON response (shared between HTTP and binary paths).
+    /// </summary>
+    private string BuildCameraResponseJson(bool goCloser)
+    {
+        Vector3 position;
+        Quaternion rotation;
+        bool hasPose;
+        bool hasBase;
+        Vector3 basePos;
+        Quaternion baseRot;
+
+        lock (poseLock)
+        {
+            position = latestPosition;
+            hasPose = poseAvailable;
+            rotation = latestRotation;
+            hasBase = hasBasePose;
+            basePos = basePosition;
+            baseRot = baseRotation;
+        }
+
+        if (!hasPose)
+        {
+            lock (lastSentLock)
+            {
+                if (hasLastSentPayload)
+                    return BuildPoseJson(lastSentPosition, lastSentAngles, goCloser);
+            }
+            return "{\"error\":\"pose_unavailable\"}";
+        }
+
+        Vector3 relativePosition = position;
+        Quaternion relativeRotation = rotation;
+
+        if (hasBase)
+        {
+            relativePosition = position - basePos;
+            relativeRotation = rotation * Quaternion.Inverse(baseRot);
+        }
+
+        Vector3 xpPosition = XPlaneUnityConv.ConvertPositionToXPlane(relativePosition, baseRot, hasBase);
+        Vector3 xpAngles = XPlaneUnityConv.ConvertRotationToXPlaneAngles(relativeRotation);
+
+        lock (lastSentLock)
+        {
+            lastSentPosition = xpPosition;
+            lastSentAngles = xpAngles;
+            hasLastSentPayload = true;
+        }
+
+        return BuildPoseJson(xpPosition, xpAngles, goCloser);
+    }
+
+    /// <summary>
+    /// Handles an HTTP connection where we already consumed the first byte.
+    /// Reconstructs the full HTTP request by prepending the first byte.
+    /// </summary>
+    private void HandleHttpConnection(NetworkStream stream, byte firstByte)
+    {
+        // We need to reconstruct the HTTP request. The first byte is part of the method (e.g., 'G' for GET, 'P' for POST).
+        // Read the rest of the HTTP request normally, but account for the consumed byte.
+        HandleClient_WithFirstByte(stream, firstByte);
+    }
+
+    private void HandleClient_WithFirstByte(NetworkStream stream, byte firstByte)
+    {
+        try
+        {
+            if (!TryReadRequestWithFirstByte(stream, firstByte, out string method, out string path, out Dictionary<string, string> headers, out byte[] body))
+            {
+                RespondWithText(stream, "Bad Request", HttpStatusCode.BadRequest);
+                return;
+            }
+
+            string normalizedPath = NormalizePath(path);
+            string verb = method?.ToUpperInvariant() ?? string.Empty;
+
+            switch (normalizedPath)
+            {
+                case CameraEndpoint:
+                    HandleGetCamera(stream, body);
+                    break;
+                case UploadImageEndpoint:
+                    HandleUploadImage(stream, verb, headers, body);
+                    break;
+                case FovEndpoint:
+                    HandleSendFov(stream, verb, body);
+                    break;
+                case TestEndpoint:
+                    HandleTestGet(stream, verb);
+                    break;
+                default:
+                    RespondWithText(stream, "Not Found", HttpStatusCode.NotFound);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            MyLogs.Log($"[WARN] VRServer: HTTP handling failed - {ex.Message}");
+        }
+    }
+
+    private bool TryReadRequestWithFirstByte(NetworkStream stream, byte firstByte, out string method, out string path, out Dictionary<string, string> headers, out byte[] body)
+    {
+        method = null;
+        path = null;
+        headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        body = Array.Empty<byte>();
+
+        var headerBytes = new List<byte>();
+        headerBytes.Add(firstByte);
+        int matched = (firstByte == (byte)'\r') ? 1 : 0;
+
+        while (true)
+        {
+            int value;
+            try { value = stream.ReadByte(); }
+            catch (IOException) { return false; }
+            if (value == -1) return false;
+
+            headerBytes.Add((byte)value);
+
+            if (matched == 0 && value == '\r') matched = 1;
+            else if (matched == 1 && value == '\n') matched = 2;
+            else if (matched == 2 && value == '\r') matched = 3;
+            else if (matched == 3 && value == '\n') break;
+            else matched = value == '\r' ? 1 : 0;
+
+            if (headerBytes.Count > MaxHeaderBytes) return false;
+        }
+
+        string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+        string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+        if (lines.Length == 0 || string.IsNullOrEmpty(lines[0])) return false;
+
+        string[] requestParts = lines[0].Split(' ');
+        if (requestParts.Length < 2) return false;
+
+        method = requestParts[0];
+        path = requestParts[1];
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrEmpty(line)) break;
+            int colonIndex = line.IndexOf(':');
+            if (colonIndex <= 0) continue;
+            headers[line.Substring(0, colonIndex).Trim()] = line.Substring(colonIndex + 1).Trim();
+        }
+
+        int contentLength = 0;
+        if (headers.TryGetValue("Content-Length", out string clVal))
+        {
+            if (!int.TryParse(clVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) || contentLength < 0)
+                return false;
+        }
+
+        if (contentLength > 0)
+        {
+            body = new byte[contentLength];
+            int totalRead = 0;
+            while (totalRead < contentLength)
+            {
+                int read = stream.Read(body, totalRead, contentLength - totalRead);
+                if (read <= 0) return false;
+                totalRead += read;
+            }
+        }
+
+        return true;
+    }
+
+    // HTTP-only client handler kept for backwards compatibility when auto-detect is bypassed.
     private void HandleClient(TcpClient client)
     {
         using (client)
