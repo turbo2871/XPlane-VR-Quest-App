@@ -5,8 +5,8 @@ using UnityEngine;
 
 /// <summary>
 /// Decodes H.264 Annex-B keyframes using Android MediaCodec hardware decoder.
-/// Each frame is an independent IDR so no frame reordering or reference tracking is needed.
-/// Falls back to JPEG SimpleJpegDecodeStrategy if not on Android or if MediaCodec fails.
+/// Uses the modern getInputBuffer/getOutputBuffer API (Android 5.0+).
+/// Each frame is an independent IDR so no reference tracking is needed.
 /// </summary>
 internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
 {
@@ -14,19 +14,17 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
     private readonly ConcurrentQueue<byte[]> pendingFrames = new ConcurrentQueue<byte[]>();
     private FrameDecodeContext context;
     private int pendingCount;
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-    private AndroidJavaObject mediaCodec;
-    private AndroidJavaObject bufferInfo;
-    private int configuredWidth;
-    private int configuredHeight;
-    private bool codecReady;
-    private readonly object codecLock = new object();
-#endif
-
     private Thread decodeThread;
     private volatile bool running;
     private readonly AutoResetEvent signal = new AutoResetEvent(false);
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+    private AndroidJavaObject mediaCodec;
+    private bool codecReady;
+    private readonly object codecLock = new object();
+    private int lastWidth;
+    private int lastHeight;
+#endif
 
     public H264DecodeStrategy(int maxPendingQueue)
     {
@@ -132,76 +130,116 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
         {
             lock (codecLock)
             {
-                // Parse SPS to get dimensions for codec configuration.
                 if (!codecReady)
                 {
-                    if (!TryParseDimensions(nalData, out int w, out int h))
-                    {
-                        MyLogs.Log("[WARN] H264Decode: Cannot parse SPS dimensions.");
-                        return false;
-                    }
-                    if (!InitCodec(w, h))
+                    // Use 0x0 — MediaCodec will determine actual size from SPS in the bitstream.
+                    if (!InitCodec(0, 0))
                         return false;
                 }
 
-                // Feed NAL data to decoder.
+                // Get an input buffer.
                 int inputIndex = mediaCodec.Call<int>("dequeueInputBuffer", (long)10000);
                 if (inputIndex < 0)
                     return false;
 
-                var inputBuffers = mediaCodec.Call<AndroidJavaObject[]>("getInputBuffers");
-                var inputBuf = inputBuffers[inputIndex];
+                // Get the ByteBuffer for this input slot.
+                AndroidJavaObject inputBuf = mediaCodec.Call<AndroidJavaObject>("getInputBuffer", inputIndex);
+                if (inputBuf == null)
+                    return false;
 
-                // Use JNI to put bytes into the ByteBuffer.
-                IntPtr bufPtr = inputBuf.Call<IntPtr>("clear");
-                var jniArray = AndroidJNIHelper.ConvertToJNIArray(nalData);
-                var putMethod = AndroidJNIHelper.GetMethodID(inputBuf.GetRawClass(), "put", "([B)Ljava/nio/ByteBuffer;");
-                AndroidJNI.CallObjectMethod(inputBuf.GetRawObject(), putMethod, new jvalue[] { new jvalue { l = jniArray } });
-                AndroidJNI.DeleteLocalRef(jniArray);
+                // Clear and fill the buffer.
+                inputBuf.Call<AndroidJavaObject>("clear");
 
+                // Write nalData into the ByteBuffer using put(byte[]).
+                using (var jniBytes = new AndroidJavaObject("java.lang.Object"))
+                {
+                    // Direct JNI approach: convert C# byte[] to Java byte[] and put into ByteBuffer.
+                    IntPtr javaByteArray = AndroidJNIHelper.ConvertToJNIArray(ConvertToSBytes(nalData));
+
+                    IntPtr putMethodId = AndroidJNIHelper.GetMethodID(
+                        inputBuf.GetRawClass(), "put", "([B)Ljava/nio/ByteBuffer;");
+                    jvalue[] args = new jvalue[1];
+                    args[0].l = javaByteArray;
+                    AndroidJNI.CallObjectMethod(inputBuf.GetRawObject(), putMethodId, args);
+                    AndroidJNI.DeleteLocalRef(javaByteArray);
+                }
+
+                inputBuf.Dispose();
+
+                // Queue the input buffer.
                 mediaCodec.Call("queueInputBuffer", inputIndex, 0, nalData.Length, (long)0, 0);
 
-                // Get decoded output.
-                if (bufferInfo == null)
-                    bufferInfo = new AndroidJavaObject("android.media.MediaCodec$BufferInfo");
-
-                int outputIndex = mediaCodec.Call<int>("dequeueOutputBuffer", bufferInfo, (long)30000);
-                if (outputIndex >= 0)
+                // Dequeue output.
+                using (var bufferInfo = new AndroidJavaObject("android.media.MediaCodec$BufferInfo"))
                 {
-                    var outputBuffers = mediaCodec.Call<AndroidJavaObject[]>("getOutputBuffers");
-                    var outputBuf = outputBuffers[outputIndex];
+                    int outputIndex = mediaCodec.Call<int>("dequeueOutputBuffer", bufferInfo, (long)30000);
 
-                    int size = bufferInfo.Call<int>("get_size");
-                    int offset = bufferInfo.Call<int>("get_offset");
+                    if (outputIndex == -2) // INFO_OUTPUT_FORMAT_CHANGED
+                    {
+                        using (var fmt = mediaCodec.Call<AndroidJavaObject>("getOutputFormat"))
+                        {
+                            lastWidth = fmt.Call<int>("getInteger", "width");
+                            lastHeight = fmt.Call<int>("getInteger", "height");
+                            MyLogs.Log($"H264Decode: Output format changed to {lastWidth}x{lastHeight}");
+                        }
+                        // Try again to get the actual frame.
+                        outputIndex = mediaCodec.Call<int>("dequeueOutputBuffer", bufferInfo, (long)10000);
+                    }
 
-                    // Read YUV data and convert to RGBA.
-                    // For COLOR_FormatYUV420SemiPlanar (NV12), we need to convert.
-                    var format = mediaCodec.Call<AndroidJavaObject>("getOutputFormat");
-                    width = format.Call<int>("getInteger", "width");
-                    height = format.Call<int>("getInteger", "height");
+                    if (outputIndex < 0)
+                        return false;
 
-                    byte[] yuvData = new byte[size];
-                    outputBuf.Call<IntPtr>("position", offset);
-                    var getMethod = AndroidJNIHelper.GetMethodID(outputBuf.GetRawClass(), "get", "([B)Ljava/nio/ByteBuffer;");
-                    var yuvArray = AndroidJNIHelper.ConvertToJNIArray(yuvData);
-                    AndroidJNI.CallObjectMethod(outputBuf.GetRawObject(), getMethod, new jvalue[] { new jvalue { l = yuvArray } });
-                    AndroidJNI.DeleteLocalRef(yuvArray);
+                    try
+                    {
+                        // Get output dimensions.
+                        if (lastWidth == 0 || lastHeight == 0)
+                        {
+                            using (var fmt = mediaCodec.Call<AndroidJavaObject>("getOutputFormat"))
+                            {
+                                lastWidth = fmt.Call<int>("getInteger", "width");
+                                lastHeight = fmt.Call<int>("getInteger", "height");
+                            }
+                        }
 
-                    rgba = ConvertNV12ToRGBA(yuvData, width, height);
+                        width = lastWidth;
+                        height = lastHeight;
 
-                    mediaCodec.Call("releaseOutputBuffer", outputIndex, false);
-                    return rgba != null;
+                        if (width <= 0 || height <= 0)
+                            return false;
+
+                        int offset = bufferInfo.Get<int>("offset");
+                        int size = bufferInfo.Get<int>("size");
+
+                        // Get the output ByteBuffer.
+                        AndroidJavaObject outputBuf = mediaCodec.Call<AndroidJavaObject>("getOutputBuffer", outputIndex);
+                        if (outputBuf == null)
+                            return false;
+
+                        // Read YUV bytes from the ByteBuffer.
+                        outputBuf.Call<AndroidJavaObject>("position", offset);
+                        byte[] yuvData = new byte[size];
+
+                        IntPtr javaOutArray = AndroidJNIHelper.ConvertToJNIArray(new sbyte[size]);
+                        IntPtr getMethodId = AndroidJNIHelper.GetMethodID(
+                            outputBuf.GetRawClass(), "get", "([B)Ljava/nio/ByteBuffer;");
+                        jvalue[] getArgs = new jvalue[1];
+                        getArgs[0].l = javaOutArray;
+                        AndroidJNI.CallObjectMethod(outputBuf.GetRawObject(), getMethodId, getArgs);
+
+                        byte[] signedBytes = AndroidJNI.FromByteArray(javaOutArray);
+                        AndroidJNI.DeleteLocalRef(javaOutArray);
+                        outputBuf.Dispose();
+
+                        Buffer.BlockCopy(signedBytes, 0, yuvData, 0, Math.Min(signedBytes.Length, yuvData.Length));
+
+                        rgba = ConvertNV12ToRGBA(yuvData, width, height);
+                        return rgba != null;
+                    }
+                    finally
+                    {
+                        mediaCodec.Call("releaseOutputBuffer", outputIndex, false);
+                    }
                 }
-                else if (outputIndex == -3) // INFO_OUTPUT_BUFFERS_CHANGED
-                {
-                    return false;
-                }
-                else if (outputIndex == -2) // INFO_OUTPUT_FORMAT_CHANGED
-                {
-                    return false;
-                }
-
-                return false;
             }
         }
         catch (Exception ex)
@@ -210,7 +248,6 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
             return false;
         }
 #else
-        // H.264 hardware decode only available on Android.
         return false;
 #endif
     }
@@ -222,14 +259,18 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
         {
             ShutdownCodec();
 
-            var format = new AndroidJavaObject("android.media.MediaFormat");
+            // If dimensions are 0, use a placeholder — MediaCodec will adapt from SPS.
+            int initW = w > 0 ? w : 1920;
+            int initH = h > 0 ? h : 1080;
+
+            AndroidJavaObject format;
             using (var mediaFormatClass = new AndroidJavaClass("android.media.MediaFormat"))
             {
                 format = mediaFormatClass.CallStatic<AndroidJavaObject>(
-                    "createVideoFormat", "video/avc", w, h);
+                    "createVideoFormat", "video/avc", initW, initH);
             }
 
-            // Request COLOR_FormatYUV420SemiPlanar (NV12) = 21
+            // COLOR_FormatYUV420SemiPlanar = 21
             format.Call("setInteger", "color-format", 21);
 
             using (var codecClass = new AndroidJavaClass("android.media.MediaCodec"))
@@ -240,10 +281,11 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
             mediaCodec.Call("configure", format, (AndroidJavaObject)null, (AndroidJavaObject)null, 0);
             mediaCodec.Call("start");
 
-            configuredWidth = w;
-            configuredHeight = h;
+            format.Dispose();
             codecReady = true;
-            MyLogs.Log($"H264Decode: MediaCodec initialized {w}x{h}");
+            lastWidth = 0;
+            lastHeight = 0;
+            MyLogs.Log($"H264Decode: MediaCodec initialized (initial {initW}x{initH})");
             return true;
         }
         catch (Exception ex)
@@ -265,43 +307,19 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
                 mediaCodec.Dispose();
                 mediaCodec = null;
             }
-            bufferInfo?.Dispose();
-            bufferInfo = null;
             codecReady = false;
+            lastWidth = 0;
+            lastHeight = 0;
         }
         catch (Exception) { }
     }
 
-    private static bool TryParseDimensions(byte[] nalData, out int width, out int height)
+    private static sbyte[] ConvertToSBytes(byte[] data)
     {
-        width = 0;
-        height = 0;
-
-        // Look for SPS NAL unit (type 7) after Annex-B start code.
-        for (int i = 0; i < nalData.Length - 4; i++)
-        {
-            if (nalData[i] == 0 && nalData[i + 1] == 0 && nalData[i + 2] == 0 && nalData[i + 3] == 1)
-            {
-                if (i + 4 < nalData.Length)
-                {
-                    int nalType = nalData[i + 4] & 0x1F;
-                    if (nalType == 7) // SPS
-                    {
-                        // Simplified SPS parsing for Baseline profile.
-                        // For a proper implementation we'd need exp-golomb decoding.
-                        // Use a reasonable default and let MediaCodec figure it out.
-                        width = 1920;
-                        height = 1080;
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // If we can't find SPS, use a default — MediaCodec will adapt.
-        width = 1920;
-        height = 1080;
-        return true;
+        var result = new sbyte[data.Length];
+        for (int i = 0; i < data.Length; i++)
+            result[i] = unchecked((sbyte)data[i]);
+        return result;
     }
 
     private static byte[] ConvertNV12ToRGBA(byte[] nv12, int width, int height)
@@ -315,7 +333,7 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
         for (int y = 0; y < height; y++)
         {
             int yRowStart = y * width;
-            // Flip vertically for Unity (bottom-up).
+            // Flip vertically for Unity.
             int dstRow = (height - 1 - y) * width;
             int uvRowStart = frameSize + (y / 2) * width;
 
@@ -346,11 +364,7 @@ internal sealed class H264DecodeStrategy : IFrameDecodeStrategy
     {
         running = false;
         signal.Set();
-        try
-        {
-            decodeThread?.Join(500);
-        }
-        catch (Exception) { }
+        try { decodeThread?.Join(500); } catch { }
         decodeThread = null;
         signal.Dispose();
         while (pendingFrames.TryDequeue(out _)) { }

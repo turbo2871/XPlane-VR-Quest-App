@@ -66,5 +66,5 @@
     "explorer.fileNesting.patterns": {
         "*.sln": "*.csproj"
     },
-    "dotnet.defaultSolution": "X-Plane_VR_Meta_Quest_Plugin.slnx"
+    "dotnet.defaultSolution": "XPlane-12--Meta-Quest--Unity-App.slnx"
 }

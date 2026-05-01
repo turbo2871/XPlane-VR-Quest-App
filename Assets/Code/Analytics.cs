@@ -13,24 +13,17 @@ public static class Analytics
     
     public static void Log(string eventName)
     {
-        CoroutineRunner.Instance.StartCoroutine(SendAnalytics(eventName, null));
+        MyLogs.Log($"Analytics: {eventName}");
     }
 
     public static void ErrorLog(string errorMessage)
     {
-        CoroutineRunner.Instance.StartCoroutine(SendAnalytics(ERROR, new Dictionary<string, string>
-        {
-            { "error", errorMessage }
-        }));
-
         MyLogs.Log($"Error: Analytics: {errorMessage}");
     }
     
     public static void Log(string eventName, Dictionary<string, string> properties)
     {
-        CoroutineRunner.Instance.StartCoroutine(SendAnalytics(eventName, properties));
-
-        MyLogs.Log($"eventName: {eventName}");
+        MyLogs.Log($"Analytics: {eventName}");
     }
     
 }

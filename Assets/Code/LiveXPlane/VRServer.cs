@@ -63,7 +63,7 @@ public class VRServer : MonoBehaviour
         quadRender = quad;
         cameraRig = rig;
 
-        quadRender?.SetOverlayFlip(false);
+        quadRender?.SetOverlayFlip(true);
         ControllerHandler.RegisterVrServer(this);
         UpdateDecoderTargets();
 
@@ -145,6 +145,11 @@ public class VRServer : MonoBehaviour
         StopServer();
     }
 
+    private Thread outboundThread;
+    private volatile bool outboundConnected;
+    private TcpClient outboundClient;
+    private readonly object outboundLock = new object();
+
     private void StartServer()
     {
         if (isRunning)
@@ -174,8 +179,17 @@ public class VRServer : MonoBehaviour
         };
         listenerThread.Start();
 
+        // Start outbound discovery + connection thread for direct WiFi mode.
+        outboundConnected = false;
+        outboundThread = new Thread(OutboundConnectLoop)
+        {
+            IsBackground = true,
+            Name = "VRServerOutbound"
+        };
+        outboundThread.Start();
+
         MyLogs.Log($"VRServer: Listening for requests on port {port}");
-        MyLogs.Log($"VRServer: Server started on port {port}");
+        MyLogs.Log($"VRServer: Server started on port {port} (also discovering host for direct WiFi)");
         EnsureContext();
     }
 
@@ -207,8 +221,81 @@ public class VRServer : MonoBehaviour
                 listenerThread.Interrupt();
             }
         }
-
         listenerThread = null;
+
+        // Stop outbound connection.
+        lock (outboundLock)
+        {
+            try { outboundClient?.Close(); } catch { }
+            outboundClient = null;
+            outboundConnected = false;
+        }
+        if (outboundThread != null && outboundThread.IsAlive)
+        {
+            outboundThread.Join(500);
+        }
+        outboundThread = null;
+    }
+
+    /// <summary>
+    /// Background thread: discovers the Mac host via UDP broadcast, then connects
+    /// to it via TCP. Keeps retrying while the server is running.
+    /// </summary>
+    private void OutboundConnectLoop()
+    {
+        while (isRunning && !outboundConnected)
+        {
+            try
+            {
+                var result = HostDiscovery.Discover();
+                if (!result.Found || !isRunning)
+                {
+                    Thread.Sleep(2000);
+                    continue;
+                }
+
+                MyLogs.Log($"VRServer: Discovered host at {result.HostIp}:{result.Port}, connecting...");
+
+                var client = new TcpClient();
+                client.NoDelay = true;
+                client.Connect(result.HostIp, result.Port);
+
+                if (client.Connected)
+                {
+                    lock (outboundLock)
+                    {
+                        outboundClient = client;
+                        outboundConnected = true;
+                    }
+                    MyLogs.Log($"VRServer: Connected to host {result.HostIp}:{result.Port} via direct WiFi!");
+
+                    // Handle this as a persistent binary TCP connection.
+                    HandleBinaryConnection(client, client.GetStream(), 0);
+
+                    // Connection ended.
+                    lock (outboundLock)
+                    {
+                        outboundConnected = false;
+                        outboundClient = null;
+                    }
+                    MyLogs.Log("VRServer: Outbound connection to host ended.");
+                }
+            }
+            catch (Exception ex)
+            {
+                MyLogs.Log($"[WARN] VRServer: Outbound connect failed - {ex.Message}");
+                lock (outboundLock)
+                {
+                    outboundConnected = false;
+                    outboundClient = null;
+                }
+            }
+
+            if (isRunning && !outboundConnected)
+            {
+                Thread.Sleep(3000);
+            }
+        }
     }
 
     private void EnsureContext()
@@ -377,17 +464,20 @@ public class VRServer : MonoBehaviour
     /// </summary>
     private void HandleBinaryConnection(TcpClient client, NetworkStream stream, byte firstByte)
     {
-        MyLogs.Log("VRServer: Binary TCP client connected.");
+        MyLogs.Log("VRServer: Binary TCP connection active.");
         client.NoDelay = true;
         byte[] headerBuf = new byte[TcpBinaryProtocol.HeaderSize];
 
-        // Handle the first message (we already read its first byte).
-        if (!TcpBinaryProtocol.TryReadMessageWithFirstByte(stream, firstByte, headerBuf, out var firstMsg, 5000))
+        // If firstByte > 0, we already consumed it from auto-detect.
+        if (firstByte > 0)
         {
-            MyLogs.Log("[WARN] VRServer: Failed to read first binary message.");
-            return;
+            if (!TcpBinaryProtocol.TryReadMessageWithFirstByte(stream, firstByte, headerBuf, out var firstMsg, 5000))
+            {
+                MyLogs.Log("[WARN] VRServer: Failed to read first binary message.");
+                return;
+            }
+            DispatchBinaryMessage(stream, firstMsg);
         }
-        DispatchBinaryMessage(stream, firstMsg);
 
         // Loop for subsequent messages on the persistent connection.
         while (isRunning && client.Connected)
@@ -398,7 +488,7 @@ public class VRServer : MonoBehaviour
             DispatchBinaryMessage(stream, msg);
         }
 
-        MyLogs.Log("VRServer: Binary TCP client disconnected.");
+        MyLogs.Log("VRServer: Binary TCP connection ended.");
     }
 
     private void DispatchBinaryMessage(NetworkStream stream, TcpBinaryProtocol.Message msg)
